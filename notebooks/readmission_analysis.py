@@ -957,7 +957,7 @@ from lightgbm import LGBMClassifier
 
 N_JOBS = -1  # use all CPU cores (2 on free Colab)
 # Search budget per model (number of sampled configurations). Lower these if your runtime is slow.
-N_ITER = {"Logistic Regression": 10, "Random Forest": 8, "LightGBM": 20}
+N_ITER = {"Logistic Regression": 8, "Random Forest": 6, "LightGBM": 15}
 
 
 def make_preprocessor():
@@ -985,8 +985,8 @@ print(f"Preprocessed feature matrix: {n_cols} columns ({len(NUM_FEATURES)} numer
 #   best configuration is chosen (`refit`) on PR-AUC only.
 # - **Overfitting check**: after the search, the best configuration is refitted on the full training set and scored on
 #   the same training data. A train PR-AUC far above the CV PR-AUC means the model memorises the training data.
-#   (We skip `return_train_score=True`, which would score every one of the ~190 fits on its training folds and almost
-#   double the tuning time.)
+#   (We skip `return_train_score=True`, which would score every single fit on its training folds and almost double the
+#   tuning time.)
 # - **`n_iter` per model** is sized to keep the notebook under about 20 min on a free Colab CPU (2 cores). Cheap models
 #   get more iterations.
 # - **Coarse-to-fine search ranges.** A wider pilot search (same 5-fold CV, training data only, so no test information
@@ -1100,7 +1100,7 @@ lr_search = run_search(
 rf_search = run_search(
     "Random Forest",
     RandomForestClassifier(class_weight="balanced_subsample", max_samples=0.5, n_jobs=1, random_state=SEED),
-    {"model__n_estimators": randint(100, 251),
+    {"model__n_estimators": randint(100, 201),
      "model__max_depth": [6, 8, 12, 16, None],
      "model__min_samples_leaf": [5, 10, 20, 50],
      "model__max_features": ["sqrt", 0.1, 0.2]},
@@ -1125,7 +1125,7 @@ rf_search = run_search(
 lgbm_search = run_search(
     "LightGBM",
     LGBMClassifier(subsample_freq=1, n_jobs=1, random_state=SEED, verbose=-1),
-    {"model__n_estimators": randint(100, 501),
+    {"model__n_estimators": randint(100, 401),
      "model__learning_rate": loguniform(0.01, 0.06),
      "model__num_leaves": randint(15, 96),
      "model__min_child_samples": randint(50, 301),
@@ -1192,23 +1192,453 @@ save_fig(fig, "12_cv_search_results")
 
 # %% [markdown]
 # **Findings from tuning (cross-validation on the training set):**
-# - **All three models clearly beat the no-skill baseline.** CV PR-AUC is 0.162 for Logistic Regression, 0.175 for Random
+# - **All three models clearly beat the no-skill baseline.** CV PR-AUC is 0.162 for Logistic Regression, 0.172 for Random
 #   Forest and 0.177 for LightGBM, against 0.090 for the Dummy, so roughly **2× the baseline**. CV ROC-AUC is 0.647, 0.655
-#   and 0.658.
-# - **The tree ensembles beat the linear model** by about 0.014 PR-AUC, which is about 2 fold-standard-deviations. Non-linear
-#   effects and interactions add a little signal. **Random Forest and LightGBM are statistically tied** (a 0.0015 difference
-#   against a std of about 0.008). The test set will rank them, but a small gap between them should not be
-#   over-interpreted.
-# - **Sensitivity to tuning:** logistic regression is almost flat across `C` and `penalty` (0.157–0.162). With 56k rows and
-#   152 columns, regularisation barely matters. The ensembles react more to their hyperparameters (LightGBM 0.162–0.177).
-# - **Overfitting check** (train PR-AUC of the refitted best model vs CV): LR 0.165 vs 0.162 (no overfitting, high bias);
-#   LightGBM 0.32 vs 0.177 (moderate); Random Forest 0.58 vs 0.175 (it memorises much of the training set). Its CV score
-#   is still among the best, because averaging many trees keeps memorisation from hurting generalisation much.
-# - **LightGBM's best configuration is strongly regularised**: a small learning rate (0.025), about 230 trees, large leaves
-#   (`min_child_samples`=113) and 42% of the columns per tree. That fits a weak, noisy signal. It also chose
-#   `scale_pos_weight=1`: re-weighting the classes does **not** improve a *ranking* metric such as PR-AUC. Re-weighting
-#   mainly shifts the predicted probabilities, and we handle the decision cut-off separately with threshold tuning
-#   (Section 8).
+#   and 0.660.
+# - **LightGBM beats the linear model** by 0.016 PR-AUC, about 2.5 fold-standard-deviations, so non-linear effects and
+#   interactions add real signal. Random Forest sits in between (+0.010 over LR). The gap between the two ensembles
+#   (0.005) is **smaller than one standard deviation**, so it should not be over-interpreted. The test set will show
+#   whether it holds.
+# - **Sensitivity to tuning:** logistic regression is almost flat across `C` and `penalty` (0.158–0.162): with 56k rows
+#   and 152 columns, regularisation barely matters. For Random Forest (0.164–0.172) the two weakest configurations have
+#   the smallest leaves (5). For LightGBM (0.162–0.177) the weakest have the highest learning rates (> 0.05).
+# - **Overfitting check** (train PR-AUC of the refitted best model vs CV): LR 0.165 vs 0.162 (no overfitting, high
+#   bias); LightGBM 0.26 vs 0.177 (moderate); Random Forest 0.34 vs 0.172 (stronger, but averaging many trees keeps its
+#   CV score competitive).
+# - **LightGBM's best configuration is strongly regularised**: the smallest learning rate (0.010) with 376 trees, very
+#   large leaves (`min_child_samples`=237) and 60% row subsampling. With a weak, noisy signal, slow and cautious learning
+#   wins.
+# - **`scale_pos_weight` barely matters.** The three best LightGBM configurations use 3.2, 1 and 10 and lie within 0.0004
+#   PR-AUC of each other. Re-weighting the classes shifts the predicted scores, but it hardly changes the *ranking* of
+#   patients, which is what PR-AUC measures. We set the decision cut-off separately with threshold tuning (Section 8).
 # - **Absolute performance is modest.** This is typical for 30-day readmission from administrative data: commonly reported
 #   ROC-AUCs on this dataset are around 0.65–0.70. Much of what drives readmission (social support, adherence, care after
 #   discharge) is not in the data.
+
+# %% [markdown]
+# ## 8. Evaluation, interpretation & production value
+#
+# ### 8.1 Out-of-fold predictions on the training set
+# Two decisions still need data: **(a)** showing why accuracy is the wrong metric and **(b)** choosing a decision
+# threshold. Neither may use the test set. We use **out-of-fold (OOF) predictions** instead: `cross_val_predict` refits
+# each best configuration on 4/5 of the training data and predicts the remaining 1/5, rotating through the same five
+# folds. Every training patient then gets a prediction from a model that never saw them, which is a fair stand-in for
+# unseen data.
+
+# %%
+from sklearn.base import clone
+from sklearn.model_selection import cross_val_predict
+
+final_models = {"Dummy": dummy_pipe, **{name: s.best_estimator_ for name, s in searches.items()}}
+oof_scores = {}
+t0 = time.time()
+for name, model in final_models.items():
+    oof_scores[name] = cross_val_predict(clone(model), X_train, y_train, cv=CV, method="predict_proba",
+                                         n_jobs=N_JOBS)[:, 1]
+print(f"OOF predictions for {len(final_models)} models in {time.time() - t0:.1f}s")
+
+BEST_MODEL = best_params_df.iloc[1:].sort_values("cv_pr_auc_mean", ascending=False)["model"].iloc[0]
+print(f"Best model (chosen by CV PR-AUC, not by test score): {BEST_MODEL}")
+
+# %% [markdown]
+# ### 8.2 Why PR-AUC, not accuracy
+# The table compares each model's OOF **accuracy at the default 0.5 threshold** with its threshold-free ranking metrics.
+
+# %%
+from sklearn.metrics import (accuracy_score, confusion_matrix, f1_score, precision_recall_curve, precision_score,
+                             recall_score, roc_auc_score, roc_curve)
+
+metric_demo = pd.DataFrame([{
+    "model": name,
+    "accuracy @0.5": accuracy_score(y_train, s >= 0.5),
+    "recall @0.5": recall_score(y_train, s >= 0.5, zero_division=0),
+    "PR-AUC": average_precision_score(y_train, s),
+    "ROC-AUC": roc_auc_score(y_train, s),
+} for name, s in oof_scores.items()])
+display(metric_demo.style.format(precision=3).hide(axis="index"))
+
+# %% [markdown]
+# **Finding: accuracy is misleading here.**
+# - The **Dummy** reaches **91.0% accuracy** while catching **0%** of readmissions.
+# - **LightGBM at the default 0.5 threshold** is *less* accurate than the Dummy (0.906) and catches only 5% of
+#   readmissions, because its scores rarely exceed 0.5. Yet its PR-AUC (0.175) is **twice** the Dummy's: it ranks patients
+#   much better, and accuracy cannot see that.
+# - **Logistic regression** (class-weighted) has the *lowest* accuracy (0.657) but catches 54% of readmissions at 0.5.
+#   Random Forest sits in between (0.803 accuracy, 33% recall). Accuracy rewards ignoring the minority class and punishes
+#   the most useful behaviour.
+#
+# **Our metrics:**
+# - **PR-AUC (primary)** focuses on the positive class, needs no threshold, and has an honest no-skill baseline equal to
+#   the prevalence (0.09). It answers the operational question directly: *as we flag more patients, how pure is the
+#   flagged list?*
+# - **ROC-AUC (secondary)** is threshold-free and is the standard metric in readmission studies, so it allows comparison
+#   with the literature. With 91% negatives, though, its false-positive rate barely moves even when there are many false
+#   alarms, so it can look more optimistic than the model really is.
+# - **Precision / recall / F1** are reported at an explicit operating threshold, because a deployed model must make yes/no
+#   decisions.
+
+# %% [markdown]
+# ### 8.3 Threshold selection (on OOF predictions, never on test)
+# A model outputs a **score**, and the decision "flag for follow-up" needs a **threshold**. The default of 0.5 is
+# arbitrary. Each model's scores live on a different scale: class weighting (`balanced` in LR and RF,
+# `scale_pos_weight` in LightGBM) inflates them by different amounts. So **every model gets its own threshold**, chosen
+# on its OOF predictions with two policies:
+# - **Max-F1** (primary): the threshold that maximises F1, the harmonic mean of precision and recall. It is a neutral
+#   balance when the costs of false alarms and of missed readmissions are not known.
+# - **Recall ≥ 0.60** (secondary): the highest threshold that still catches at least 60% of readmissions. This matches a
+#   programme whose goal is "do not miss most readmissions", at the cost of more false alarms.
+#
+# Choosing the threshold on the test set would leak test information into the model and overstate performance.
+
+# %%
+RECALL_TARGET = 0.60
+
+
+def choose_thresholds(y_true, scores):
+    precision, recall, thresholds = precision_recall_curve(y_true, scores)
+    p, r = precision[:-1], recall[:-1]  # the last PR point has no threshold
+    f1 = np.divide(2 * p * r, p + r, out=np.zeros_like(p), where=(p + r) > 0)
+    i_f1 = int(np.argmax(f1))
+    ok = np.where(r >= RECALL_TARGET)[0]
+    i_rec = int(ok[-1])  # thresholds increase with index -> the last index meeting the target = highest threshold
+    return {"thr_f1": thresholds[i_f1], "oof_precision_f1": p[i_f1], "oof_recall_f1": r[i_f1], "oof_f1": f1[i_f1],
+            "thr_recall": thresholds[i_rec], "oof_precision_recall": p[i_rec], "oof_recall_recall": r[i_rec]}
+
+
+thresholds = {name: choose_thresholds(y_train, s) for name, s in oof_scores.items()}
+display(pd.DataFrame(thresholds).T.style.format(precision=3))
+
+# %% [markdown]
+# ### 8.4 Final evaluation on the test set (used once)
+# This is the **only** place where the test set is used to measure performance. Each model was fitted on the full
+# training set during the search (`refit`), and its threshold comes from Section 8.3. We report:
+# - **PR-AUC** (primary) and **ROC-AUC** (secondary), with **95% bootstrap confidence intervals** (1,000 resamples of
+#   the test set) so we can tell real differences from noise;
+# - precision, recall, F1 and the share of patients flagged, at the max-F1 threshold and at the recall-target threshold.
+
+# %%
+t0 = time.time()
+test_scores = {name: model.predict_proba(X_test)[:, 1] for name, model in final_models.items()}
+y_te = y_test.to_numpy()
+
+N_BOOT = 1000
+rng_boot = np.random.default_rng(SEED)
+boot_idx = [rng_boot.integers(0, len(y_te), len(y_te)) for _ in range(N_BOOT)]
+boot = {name: np.array([[average_precision_score(y_te[i], s[i]), roc_auc_score(y_te[i], s[i])] for i in boot_idx])
+        for name, s in test_scores.items()}
+
+rows = []
+for name, s in test_scores.items():
+    th = thresholds[name]
+    pred_f1, pred_rec = s >= th["thr_f1"], s >= th["thr_recall"]
+    rows.append({
+        "model": name,
+        "test_pr_auc": average_precision_score(y_te, s),
+        "pr_auc_ci_low": np.percentile(boot[name][:, 0], 2.5), "pr_auc_ci_high": np.percentile(boot[name][:, 0], 97.5),
+        "test_roc_auc": roc_auc_score(y_te, s),
+        "roc_auc_ci_low": np.percentile(boot[name][:, 1], 2.5), "roc_auc_ci_high": np.percentile(boot[name][:, 1], 97.5),
+        "cv_pr_auc": best_params_df.set_index("model").loc[name, "cv_pr_auc_mean"],
+        "threshold_f1": th["thr_f1"],
+        "precision_f1": precision_score(y_te, pred_f1, zero_division=0),
+        "recall_f1": recall_score(y_te, pred_f1),
+        "f1": f1_score(y_te, pred_f1),
+        "flagged_share_f1": pred_f1.mean(),
+        "threshold_recall60": th["thr_recall"],
+        "precision_recall60": precision_score(y_te, pred_rec, zero_division=0),
+        "recall_recall60": recall_score(y_te, pred_rec),
+        "flagged_share_recall60": pred_rec.mean(),
+        "accuracy_at_0.5": accuracy_score(y_te, s >= 0.5),
+    })
+model_comparison = pd.DataFrame(rows)
+model_comparison.to_csv(RES_DIR / "model_comparison.csv", index=False)
+print(f"Test evaluation (incl. {N_BOOT} bootstrap resamples) in {time.time() - t0:.1f}s")
+display(model_comparison.set_index("model").T.style.format(precision=3))
+
+# Paired bootstrap: is the best model really better than the others on the test set?
+paired = pd.DataFrame([{
+    "comparison": f"{BEST_MODEL} − {other}",
+    "Δ PR-AUC": average_precision_score(y_te, test_scores[BEST_MODEL]) - average_precision_score(y_te, test_scores[other]),
+    "95% CI low": np.percentile(boot[BEST_MODEL][:, 0] - boot[other][:, 0], 2.5),
+    "95% CI high": np.percentile(boot[BEST_MODEL][:, 0] - boot[other][:, 0], 97.5),
+    "P(best not better)": np.mean(boot[BEST_MODEL][:, 0] - boot[other][:, 0] <= 0),
+} for other in final_models if other != BEST_MODEL])
+display(paired.style.format(precision=4).hide(axis="index"))
+
+# %% [markdown]
+# **Findings on the test set:**
+# - **Test agrees with CV for every model** (PR-AUC LR 0.160 vs 0.162, RF 0.173 vs 0.172, LightGBM 0.176 vs 0.177). The CV
+#   estimates were reliable, and the tuning did not overfit the CV folds.
+# - **Selected model (by CV): LightGBM**, with test **PR-AUC 0.176 (95% CI 0.161–0.195)**, about 2× the 0.090 baseline,
+#   and **ROC-AUC 0.656 (0.640–0.673)**. It is also the best of the four on the test set.
+# - **Paired bootstrap:** LightGBM is reliably better than logistic regression (+0.016 PR-AUC, CI 0.008–0.025) and than
+#   the Dummy, but **not significantly better than Random Forest** (+0.003, CI −0.004 to +0.010; Random Forest is as good
+#   or better in 20% of resamples). The two ensembles are practically tied. LightGBM leads on every metric and trains in
+#   seconds, which makes it the sensible choice.
+# - **At the max-F1 threshold** (0.311, chosen on OOF), LightGBM flags **15.5%** of patients with **precision 19.4%**
+#   (2.2× the base rate), **recall 33.5%** and **F1 0.246** (RF 0.241, LR 0.231).
+# - **The recall-target thresholds transfer well:** each model reaches test recall 0.60–0.61 as designed on OOF. But
+#   catching 60% of readmissions means flagging **about 40% of all patients** at only about 13% precision. That is the
+#   price of a weak signal.
+
+# %% [markdown]
+# ### 8.5 Precision–recall and ROC curves (test set)
+
+# %%
+base_rate_test = y_te.mean()
+fig, ax = plt.subplots(figsize=(7, 5))
+for name in ["Logistic Regression", "Random Forest", "LightGBM"]:
+    p, r, _ = precision_recall_curve(y_te, test_scores[name])
+    ap = model_comparison.set_index("model").loc[name, "test_pr_auc"]
+    ax.plot(r, p, lw=2, color=MODEL_COLORS[name], label=f"{name} (PR-AUC {ap:.3f})")
+ax.axhline(base_rate_test, color=INK_SECONDARY, ls="--", lw=1, label=f"No skill / Dummy = prevalence ({base_rate_test:.3f})")
+th = thresholds[BEST_MODEL]["thr_f1"]
+s_best = test_scores[BEST_MODEL]
+ax.plot(recall_score(y_te, s_best >= th), precision_score(y_te, s_best >= th), "o", ms=9, color=MODEL_COLORS[BEST_MODEL],
+        mec="white", mew=1.5, label=f"{BEST_MODEL} at max-F1 threshold")
+ax.set_xlabel("Recall (share of readmissions caught)")
+ax.set_ylabel("Precision (share of flagged patients readmitted)")
+ax.set_xlim(0, 1)
+ax.set_ylim(0, 0.6)
+ax.set_title("Precision–recall curves (test set)")
+ax.legend(loc="upper right", fontsize=9)
+save_fig(fig, "13_pr_curves")
+
+# %%
+fig, ax = plt.subplots(figsize=(6, 5.5))
+for name in ["Logistic Regression", "Random Forest", "LightGBM"]:
+    fpr, tpr, _ = roc_curve(y_te, test_scores[name])
+    auc = model_comparison.set_index("model").loc[name, "test_roc_auc"]
+    ax.plot(fpr, tpr, lw=2, color=MODEL_COLORS[name], label=f"{name} (ROC-AUC {auc:.3f})")
+ax.plot([0, 1], [0, 1], color=INK_SECONDARY, ls="--", lw=1, label="No skill / Dummy (0.500)")
+ax.set_xlabel("False positive rate")
+ax.set_ylabel("True positive rate (recall)")
+ax.set_title("ROC curves (test set)")
+ax.legend(loc="lower right", fontsize=9)
+ax.set_aspect("equal")
+save_fig(fig, "14_roc_curves")
+
+# %% [markdown]
+# **Finding:** the PR curve shows where the models differ. In the **high-risk region**, at 10% recall, precision is 29%
+# for LightGBM, 27% for Random Forest and 23% for logistic regression (at 20% recall: 25%, 24% and 20%). Beyond recall ≈
+# 0.5 all curves converge towards the base rate (about 14–15% precision): outside the top-risk group, the models know
+# little more than the prevalence. In ROC space the three curves almost overlap (0.646–0.656) and this difference
+# disappears, which is another reason PR-AUC is our primary metric.
+
+# %% [markdown]
+# ### 8.6 Confusion matrix of the best model (max-F1 threshold, test set)
+
+# %%
+from matplotlib.colors import LinearSegmentedColormap
+
+thr_best = thresholds[BEST_MODEL]["thr_f1"]
+cm = confusion_matrix(y_te, s_best >= thr_best)
+cm_pct = cm / cm.sum(axis=1, keepdims=True)
+blues = LinearSegmentedColormap.from_list("seq_blue", ["#ffffff", "#cce3fd", "#6aabf1", "#257de0", "#1757ac"])
+fig, ax = plt.subplots(figsize=(5.8, 4.8))
+ax.imshow(cm_pct, cmap=blues, vmin=0, vmax=1)
+cell_names = [["True negatives", "False positives\n(false alarms)"], ["False negatives\n(missed)", "True positives"]]
+for i in range(2):
+    for j in range(2):
+        ax.text(j, i, f"{cell_names[i][j]}\n{cm[i, j]:,}\n({cm_pct[i, j]:.0%} of row)", ha="center", va="center",
+                fontsize=10, color="white" if cm_pct[i, j] > 0.55 else INK)
+ax.set_xticks([0, 1], ["Not flagged", "Flagged high-risk"])
+ax.set_yticks([0, 1], ["Not readmitted", "Readmitted <30d"])
+ax.set_xlabel("Model decision")
+ax.set_ylabel("Actual outcome")
+ax.grid(False)
+ax.set_title(f"{BEST_MODEL}: confusion matrix (threshold {thr_best:.3f})")
+save_fig(fig, "15_confusion_matrix")
+
+# %% [markdown]
+# **Finding:** at the max-F1 threshold, LightGBM catches **420 of 1,255** readmissions (33%) and misses 835. It raises
+# **1,744 false alarms**, so about **4 non-readmitted patients are flagged for every readmission caught**. 86% of patients
+# who are not readmitted are correctly left unflagged. For a **low-cost** intervention (a follow-up phone call,
+# medication reconciliation) this ratio is acceptable. For an expensive intervention (home visits), a hospital would pick a
+# higher threshold, meaning a shorter and purer list (see the top-K analysis below).
+
+# %% [markdown]
+# ### 8.7 Interpretability: which factors drive the risk?
+# **Permutation importance** (on the test set, best model): shuffle one input column at a time and measure how much
+# test PR-AUC drops. A large drop means the model relies on that feature. It works for any model and on the **original
+# 46 input features** (not the 150 one-hot columns), so it answers the research question directly. Two caveats:
+# correlated features share importance (for example `number_inpatient` and `total_prior_visits`), and importance means
+# *predictive reliance*, **not causation**.
+
+# %%
+from sklearn.inspection import permutation_importance
+
+t0 = time.time()
+perm = permutation_importance(final_models[BEST_MODEL], X_test, y_test, scoring="average_precision",
+                              n_repeats=3, random_state=SEED, n_jobs=N_JOBS)
+print(f"Permutation importance ({X_test.shape[1]} features x 3 repeats) in {time.time() - t0:.1f}s")
+perm_df = (pd.DataFrame({"feature": X_test.columns, "importance_mean": perm.importances_mean,
+                         "importance_std": perm.importances_std})
+           .sort_values("importance_mean", ascending=False).reset_index(drop=True))
+perm_df.to_csv(RES_DIR / "permutation_importance.csv", index=False)
+
+top15 = perm_df.head(15).iloc[::-1]
+fig, ax = plt.subplots(figsize=(8, 6))
+ax.barh(top15["feature"], top15["importance_mean"], xerr=top15["importance_std"], color=MODEL_COLORS[BEST_MODEL],
+        height=0.65, error_kw={"ecolor": INK_SECONDARY, "elinewidth": 1, "capsize": 3})
+ax.axvline(0, color=AXIS, lw=1)
+ax.set_xlabel("Drop in test PR-AUC when the feature is shuffled (mean ± std, 3 repeats)")
+ax.set_title(f"Top 15 features by permutation importance ({BEST_MODEL}, test set)")
+ax.grid(axis="y", visible=False)
+save_fig(fig, "16_permutation_importance")
+
+# %% [markdown]
+# **Finding:** **discharge destination dominates.** Shuffling it drops test PR-AUC by 0.055 (from 0.176 to about 0.12),
+# which is roughly two-thirds of the model's gain over the no-skill baseline. **Prior inpatient admissions** come second
+# (0.018), followed by payer, primary diagnosis, age, number of diagnoses, total prior visits and procedures. These are
+# the same drivers the EDA and the mutual-information ranking found. Medications (insulin, number of active drugs, about
+# 0.001) and HbA1c contribute almost nothing. `total_prior_visits` counts for much less than `number_inpatient` because
+# the two carry overlapping information: correlated features share importance.
+
+# %% [markdown]
+# **Sanity check: logistic regression coefficients.** The linear model is fully transparent. If its strongest
+# coefficients point in the same direction as the permutation importances, we can trust that the drivers are real and
+# not an artefact of one model. Numeric features are standardised, so their coefficient is the change in log-odds per
+# **1 standard deviation**. For one-hot columns, the coefficient compares that category with the average of the
+# feature's other categories. With L1 regularisation, many coefficients are exactly 0.
+
+# %%
+lr_pipe = final_models["Logistic Regression"]
+coef_names = [n.split("__", 1)[1] for n in lr_pipe.named_steps["prep"].get_feature_names_out()]
+coefs = pd.Series(lr_pipe.named_steps["model"].coef_[0], index=coef_names)
+print(f"Non-zero coefficients: {(coefs != 0).sum()} of {len(coefs)} (L1 set the rest to exactly 0)")
+coef_top = pd.concat([coefs.nlargest(10), coefs.nsmallest(10)]).sort_values()
+coefs.rename("coefficient").to_frame().assign(odds_ratio=np.exp(coefs)).sort_values("coefficient") \
+    .to_csv(RES_DIR / "lr_coefficients.csv", index_label="feature")
+
+fig, ax = plt.subplots(figsize=(8, 6.5))
+ax.barh(coef_top.index, coef_top.values, color=[PALETTE[7] if v > 0 else PALETTE[0] for v in coef_top.values],
+        height=0.65)
+ax.axvline(0, color=AXIS, lw=1)
+ax.set_xlabel("Coefficient (log-odds; numeric features per 1 SD)")
+ax.set_title("Logistic regression: strongest risk-raising (red) and risk-lowering (blue) terms")
+ax.grid(axis="y", visible=False)
+save_fig(fig, "17_lr_coefficients")
+
+# %% [markdown]
+# **Finding: the linear model agrees.**
+# - **Risk-raising:** discharge to another hospital or rehab (largest coefficient, odds ratio ≈ 2.4) and to a nursing or
+#   long-term care facility (≈ 1.4), more prior inpatient stays (≈ 1.2 per SD), a secondary cancer diagnosis, nephrology
+#   (kidney disease) admissions and an unknown payer.
+# - **Risk-lowering:** discharge home (≈ 0.76) and orthopedic reconstructive surgery (≈ 0.63, mostly planned joint
+#   replacements in relatively healthy patients).
+#
+# Two very different model families point to the same drivers, so the findings are **robust**, not an artefact of one
+# algorithm. They are **associations, not causes**: discharge to a facility *marks* frailty, it does not *cause*
+# readmission.
+
+# %% [markdown]
+# ### 8.8 Production value: who should the care team call?
+# A hospital cannot follow up intensively with every patient. The realistic question is: **"If we can only follow up
+# with the top K% highest-risk patients at discharge, how many of the 30-day readmissions do we reach?"** We rank test
+# patients by predicted risk and report:
+# - **capture rate**: the share of all readmissions that fall inside the flagged group (recall at K);
+# - **precision**: the share of flagged patients who are actually readmitted;
+# - **lift**: precision ÷ base rate, i.e. how many times better than flagging patients at random;
+# - **patients per readmission found**: 1 ÷ precision, the number of follow-ups needed to reach one readmission.
+
+# %%
+TOP_K = [0.05, 0.10, 0.20]
+topk_rows = []
+for name, s in test_scores.items():
+    order = np.argsort(-s, kind="stable")
+    for k in TOP_K:
+        n_flag = int(np.ceil(k * len(s)))
+        caught = int(y_te[order[:n_flag]].sum())
+        prec = caught / n_flag
+        topk_rows.append({"model": name, "top_k_pct": int(k * 100), "n_flagged": n_flag, "readmissions_caught": caught,
+                          "total_readmissions": int(y_te.sum()), "capture_rate": caught / y_te.sum(),
+                          "precision": prec, "lift": prec / base_rate_test, "patients_per_readmission_found": 1 / prec})
+topk = pd.DataFrame(topk_rows)
+topk.to_csv(RES_DIR / "topk_capture.csv", index=False)
+display(topk.pivot(index="model", columns="top_k_pct", values=["capture_rate", "precision", "lift"])
+        .loc[MODEL_ORDER].style.format(precision=3))
+
+# %%
+fig, axes = plt.subplots(1, 2, figsize=(13, 5))
+ax = axes[0]
+frac = np.arange(1, len(y_te) + 1) / len(y_te)
+for name in ["Logistic Regression", "Random Forest", "LightGBM"]:
+    order = np.argsort(-test_scores[name], kind="stable")
+    gains = np.cumsum(y_te[order]) / y_te.sum()
+    ax.plot(frac * 100, gains * 100, lw=2, color=MODEL_COLORS[name], label=name)
+ax.plot([0, 100], [0, 100], color=INK_SECONDARY, ls="--", lw=1, label="Random targeting (Dummy)")
+best_topk = topk[topk["model"] == BEST_MODEL]
+for _, r in best_topk.iterrows():
+    ax.plot(r["top_k_pct"], r["capture_rate"] * 100, "o", ms=8, color=MODEL_COLORS[BEST_MODEL], mec="white", mew=1.5)
+    ax.annotate(f"top {r['top_k_pct']}% → {r['capture_rate']:.0%}", (r["top_k_pct"], r["capture_rate"] * 100),
+                xytext=(8, -16), textcoords="offset points", fontsize=9, color=INK,
+                bbox={"boxstyle": "round,pad=0.2", "fc": "white", "ec": "none"})
+ax.set_xlabel("Patients flagged, highest risk first (%)")
+ax.set_ylabel("30-day readmissions captured (%)")
+ax.set_title("Cumulative gains (test set)")
+ax.legend(loc="lower right", fontsize=9)
+
+ax = axes[1]
+order = np.argsort(-s_best, kind="stable")
+deciles = np.array_split(y_te[order], 10)
+lift_dec = [d.mean() / base_rate_test for d in deciles]
+bars = ax.bar(range(1, 11), lift_dec, color=MODEL_COLORS[BEST_MODEL], width=0.65, zorder=2)
+ax.axhline(1, color=INK_SECONDARY, ls="--", lw=1, zorder=1)
+for t in ax.bar_label(bars, labels=[f"{v:.1f}×" for v in lift_dec], padding=3, fontsize=9, color=INK_SECONDARY):
+    t.set_bbox({"boxstyle": "round,pad=0.15", "fc": "white", "ec": "none"})
+ax.text(10.4, 1.03, "random = 1×", ha="right", va="bottom", fontsize=9, color=INK_SECONDARY)
+ax.set_xticks(range(1, 11), [f"D{i}" for i in range(1, 11)])
+ax.set_xlabel("Risk decile (D1 = highest 10% of predicted risk)")
+ax.set_ylabel("Lift (readmission rate ÷ base rate)")
+ax.set_title(f"Lift by risk decile ({BEST_MODEL}, test set)")
+ax.grid(axis="x", visible=False)
+fig.tight_layout()
+save_fig(fig, "18_gains_and_lift")
+
+# %% [markdown]
+# **Finding: the model's value is concentrated in the highest-risk group.**
+#
+# | Follow-up capacity | Readmissions reached (capture) | Precision | Lift vs random | Follow-ups per readmission found |
+# |---|---|---|---|---|
+# | Top 5% (700 patients) | 15.3% | 27.4% | 3.1× | 3.6 |
+# | **Top 10% (1,400)** | **24.9%** | **22.3%** | **2.5×** | **4.5** (random: 10.9) |
+# | Top 20% (2,799) | 39.8% | 17.9% | 2.0× | 5.6 |
+#
+# - **For decision-makers:** with the *same* follow-up capacity, say calling 10% of discharged patients, the model reaches
+#   **2.5× as many future readmissions** as choosing patients at random. In the top decile 1 in 4.5 calls reaches a patient
+#   who will be readmitted, against 1 in 11 without the model.
+# - **Diminishing returns:** lift is 2.5× in the top decile and 1.5× in the second, about 1.0× in the third and fourth,
+#   and below 1 after that. The model is most useful for programmes that target the **top 10–20%** of discharges.
+# - Random Forest reaches slightly fewer readmissions (14.0% / 23.9% / 38.2%), and logistic regression fewer still at the
+#   top (12.0% / 22.1% / 37.1%).
+# - **What it is not:** about 75% of readmissions fall *outside* the top 10%. The model is a **prioritisation tool** for
+#   scarce follow-up resources, not a replacement for good discharge care for everyone. Its real benefit also depends on
+#   how well the follow-up intervention actually prevents readmissions, which this data cannot measure.
+
+# %% [markdown]
+# ### 8.9 Limitations
+# - **Data age and setting.** The data come from 1999–2008, from 130 US hospitals. Clinical practice, diagnosis coding
+#   (ICD-9 was replaced by ICD-10 in 2015) and readmission incentives (the US penalty programme started in 2012) have
+#   changed since. The model must be **retrained and validated on current local data** before any use.
+# - **Observational data, so associations are not causes.** The drivers we found (for example discharge to a facility)
+#   *mark* high risk, but changing them would not necessarily change the outcome. The model tells *whom* to prioritise,
+#   not *what* to do.
+# - **Calibration is not guaranteed.** Class weights (LR, RF) inflate the scores, and LightGBM is not calibrated by design.
+#   The scores are **rankings, not probabilities**. Before communicating "this patient has an x% risk", the model must be
+#   calibrated (for example isotonic regression on held-out data) and checked with a reliability plot.
+# - **Missing predictors limit performance.** There are no social factors (living alone, transport, health literacy), no
+#   vital signs, almost no lab values and no information about care after discharge. These are a major reason why
+#   ROC-AUC stays around 0.65, consistent with the literature on administrative readmission models.
+# - **Label quality.** Readmissions to hospitals outside the data source may not be recorded, so some "negatives" may be
+#   undetected positives.
+# - **Scope.** Only the first encounter per patient is used, so the model is validated for index admissions. Patients'
+#   later stays are not represented.
+# - **Fairness not evaluated.** Performance across race, gender and payer groups should be checked before deployment.
+#   `payer_code` is among the important features and may partly encode socioeconomic status.
+# - **One random split, no external validation.** Bootstrap intervals measure sampling noise, but not shifts over time or
+#   between hospitals. The data contain no dates or hospital IDs, so a temporal or hospital-level validation is
+#   impossible here.
+
+# %%
+total_runtime = time.time() - NOTEBOOK_START
+print(f"Total notebook runtime: {total_runtime:.0f}s ({total_runtime / 60:.1f} min)")
