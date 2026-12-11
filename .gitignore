@@ -221,3 +221,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- Project: never commit raw data ----
+data/
+diabetic_data.csv
+IDS_mapping.csv
+diabetes_130_us_hospitals.zip
+*diabetes+130-us+hospitals*.zip

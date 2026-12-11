@@ -1,0 +1,17 @@
+step,description,rows,cols,rows_delta,cols_delta
+0_raw,Raw data loaded from ucimlrepo,101766,50,0,0
+1_question_marks,"Replaced 192,849 '?' cells with NaN",101766,50,0,0
+2_drop_weight,Dropped 'weight' (96.9% missing),101766,49,0,-1
+3_invalid_gender,Removed 3 rows with gender 'Unknown/Invalid',101763,49,-3,0
+4_first_encounter,"Kept first encounter per patient (71,515 unique patients)",71515,49,-30248,0
+5_expired_hospice,"Removed 1,545 expired/hospice encounters (ids [11, 13, 14, 19, 20, 21])",69970,49,-1545,0
+6_target,Created readmitted_30 (positive rate 8.97%); dropped 'readmitted',69970,49,0,0
+7_payer_specialty,NaN -> 'Unknown' in payer_code/medical_specialty; specialty levels 71 -> 11 (rare <1% -> 'Other'),69970,49,0,0
+8_constant_cols,"Dropped constant columns: ['examide', 'citoglipton', 'glimepiride-pioglitazone']",69970,46,0,-3
+9_drop_ids,Dropped encounter_id and patient_nbr,69970,44,0,-2
+10_icd9_groups,Mapped diag_1/2/3 ICD-9 codes to 9 disease groups (+Missing); dropped raw codes,69970,44,0,0
+11_age_midpoint,Replaced age bracket with numeric midpoint 'age_mid',69970,44,0,0
+12_total_prior_visits,Added total_prior_visits = outpatient + emergency + inpatient,69970,45,0,1
+13_med_counts,Added n_med_changes and n_meds_active (from 20 non-constant med columns),69970,47,0,2
+14_id_groups,Mapped admission_type/discharge_disposition/admission_source IDs to categorical groups,69970,47,0,0
+15_lab_labels,Renamed 'None' -> 'Not measured' in max_glu_serum and A1Cresult,69970,47,0,0

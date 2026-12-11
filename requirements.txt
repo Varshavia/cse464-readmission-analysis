@@ -1,0 +1,14 @@
+# Runtime dependencies of notebooks/readmission_analysis.ipynb
+# (on Google Colab everything except ucimlrepo is preinstalled; the notebook installs what is missing)
+numpy>=1.24
+pandas>=2.0
+scikit-learn>=1.4
+lightgbm>=4.0
+matplotlib>=3.7
+seaborn>=0.13
+ucimlrepo>=0.0.7
+
+# Only needed to rebuild/execute the notebook locally
+jupytext>=1.16
+nbconvert>=7.0
+ipykernel>=6.0
