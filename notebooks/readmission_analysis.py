@@ -26,13 +26,14 @@
 # diabetic patients, with demographics, diagnoses, lab tests, medications and prior utilisation.
 #
 # **Notebook structure**
-# 1. Setup & data loading
-# 2. Data overview
-# 3. Cleaning (every step logged)
-# 4. Feature engineering
-# 5. EDA & feature analysis
-# 6. Modeling & hyperparameter tuning
-# 7. Evaluation, interpretation & production value
+# 1. Setup
+# 2. Data loading
+# 3. Data overview
+# 4. Cleaning (every step logged)
+# 5. Feature engineering
+# 6. Train/test split, EDA & feature analysis
+# 7. Modeling & hyperparameter tuning
+# 8. Evaluation, interpretation & production value
 #
 # > The notebook is self-contained: **Runtime → Run all** on a fresh Colab runtime reproduces every number, table and figure.
 
@@ -263,7 +264,7 @@ print(f"Raw positive rate (readmitted <30 days): {(raw['readmitted'] == '<30').m
 # None of them learns anything from the data distribution that could carry test information into training. The one
 # exception is the rare-category collapse of `medical_specialty`. It uses only category *counts* and never the target, and
 # the pipeline's `OneHotEncoder(min_frequency=...)` repeats the same idea fold by fold later. Imputation and scaling, which
-# do learn from the data, happen **inside sklearn Pipelines** (Section 6) and are fitted on training folds only.
+# do learn from the data, happen **inside sklearn Pipelines** (Section 7) and are fitted on training folds only.
 
 # %%
 cleaning_log = []
@@ -529,7 +530,7 @@ print(f"Saved {(RES_DIR / 'cleaning_log.csv').relative_to(ROOT)}")
 
 # %% [markdown]
 # ### Final feature set
-# Features are split by type. The modeling pipeline (Section 6) handles each type differently: numeric features are
+# Features are split by type. The modeling pipeline (Section 7) handles each type differently: numeric features are
 # median-imputed and scaled, categorical features are imputed with the most frequent value and one-hot encoded. `race`
 # still has a few NaN values on purpose (about 2%). They are imputed **inside** the pipeline, so the imputer only sees
 # training folds.
@@ -549,3 +550,355 @@ print(f"Numeric features ({len(NUM_FEATURES)}): {NUM_FEATURES}")
 print(f"Categorical features ({len(CAT_FEATURES)}): {CAT_FEATURES}")
 print(f"\nRemaining missing values:\n{df.isna().sum()[df.isna().sum() > 0].to_string()}")
 print(f"\nTarget readmitted_30: {df[TARGET].sum():,} positives / {len(df):,} = {df[TARGET].mean():.2%}")
+
+# %% [markdown]
+# ## 6. Train/test split, EDA & feature analysis
+#
+# ### 6.1 Stratified train/test split, done *before* EDA
+# We split now, before exploring, and we explore **only the training set**. Looking at the test set is a subtle form of
+# leakage: a pattern we notice there can shape our features or model choices, and then the test score no longer measures
+# performance on unseen data. The test set stays locked until the final evaluation (Section 8).
+#
+# - **80/20**: about 14k test encounters (about 1,250 positives), enough for stable PR-AUC and ROC-AUC estimates.
+# - **Stratified** on the target: both sets keep the same 9% positive rate. With a rare class, a random split could
+#   otherwise give noticeably different prevalences.
+
+# %%
+from sklearn.model_selection import train_test_split
+
+X = df.drop(columns=TARGET)
+y = df[TARGET]
+X_train, X_test, y_train, y_test = train_test_split(
+    X, y, test_size=0.20, stratify=y, random_state=SEED
+)
+train_df = X_train.assign(**{TARGET: y_train})  # training data only, used for all EDA below
+
+split_summary = pd.DataFrame({
+    "rows": [len(X_train), len(X_test)],
+    "positives": [int(y_train.sum()), int(y_test.sum())],
+    "positive_rate": [y_train.mean(), y_test.mean()],
+}, index=["train", "test"])
+display(split_summary.style.format({"rows": "{:,}", "positives": "{:,}", "positive_rate": "{:.2%}"}))
+BASE_RATE = y_train.mean()
+
+# %% [markdown]
+# ### 6.2 Target imbalance
+
+# %%
+counts = y_train.value_counts().sort_index()
+labels = ["Not readmitted\nwithin 30 days", "Readmitted\nwithin 30 days"]
+fig, ax = plt.subplots(figsize=(6, 3.8))
+bars = ax.bar(labels, counts.values, color=[PALETTE[0], PALETTE[1]], width=0.55)
+ax.bar_label(bars, labels=[f"{n:,}\n({n / counts.sum():.1%})" for n in counts.values],
+             padding=4, color=INK_SECONDARY, fontsize=10)
+ax.set_ylim(0, counts.max() * 1.2)
+ax.set_ylabel("Encounters (training set)")
+ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+ax.set_title("Class balance of readmitted_30 (training set)")
+ax.grid(axis="x", visible=False)
+save_fig(fig, "02_target_imbalance")
+
+# %% [markdown]
+# **Finding:** only **9.0%** of training encounters (5,022 of 55,976) are 30-day readmissions. A trivial model that always
+# predicts "not readmitted" would be **91% accurate** and still miss every readmission.
+#
+# **Why this drives metric choice.** Accuracy rewards the majority class, so we will not use it. We use
+# **PR-AUC (average precision)** as the primary metric. It measures how well the model ranks the rare positives at the top,
+# and its no-skill baseline equals the prevalence (about 0.09), which makes any improvement easy to see. **ROC-AUC** is the
+# secondary metric. All models also use **class weighting** so that the rare class is not ignored during training.
+
+# %% [markdown]
+# ### 6.3 Readmission rate by key factors
+# For each factor we plot the **30-day readmission rate per group** together with a 95% Wilson confidence interval.
+# The Wilson interval stays valid for small groups and for rates near 0. The dashed line is the overall training-set
+# rate. A group whose interval does not cross that line differs reliably from the average patient.
+
+# %%
+from scipy.stats import norm
+
+
+def wilson_ci(k, n, conf=0.95):
+    """Wilson score interval for a binomial proportion (vectorised)."""
+    z = norm.ppf(1 - (1 - conf) / 2)
+    p = k / n
+    centre = (p + z**2 / (2 * n)) / (1 + z**2 / n)
+    half = z * np.sqrt(p * (1 - p) / n + z**2 / (4 * n**2)) / (1 + z**2 / n)
+    return centre - half, centre + half
+
+
+def rate_table(data, col, order=None):
+    """Readmission rate, count and 95% CI per level of `col`."""
+    t = data.groupby(col, observed=True)[TARGET].agg(n="size", positives="sum")
+    t["rate"] = t["positives"] / t["n"]
+    t["ci_low"], t["ci_high"] = wilson_ci(t["positives"], t["n"])
+    return t.reindex(order) if order is not None else t.sort_values("rate")
+
+
+def plot_rate_by(data, col, title, fig_name, order=None, horizontal=False, xlabel=None):
+    """Bar chart of readmission rate per group, with CI whiskers and the overall-rate reference line."""
+    t = rate_table(data, col, order)
+    tick_labels = [f"{idx}\n(n={n:,})" if not horizontal else f"{idx}  (n={n:,})" for idx, n in zip(t.index, t["n"])]
+    err = np.vstack([t["rate"] - t["ci_low"], t["ci_high"] - t["rate"]]) * 100
+    pos = np.arange(len(t))
+    if horizontal:
+        fig, ax = plt.subplots(figsize=(8, 0.45 * len(t) + 1.4))
+        ax.barh(pos, t["rate"] * 100, xerr=err, color=PALETTE[0], height=0.6,
+                error_kw={"ecolor": INK_SECONDARY, "elinewidth": 1, "capsize": 3})
+        ax.axvline(BASE_RATE * 100, color=INK_SECONDARY, ls="--", lw=1)
+        ax.set_ylim(-0.6, len(t) - 0.05)
+        ax.text(BASE_RATE * 100, len(t) - 0.35, f" overall {BASE_RATE:.1%}", color=INK_SECONDARY, fontsize=9, va="center")
+        ax.set_yticks(pos, tick_labels)
+        ax.set_xlabel("30-day readmission rate (%)")
+        ax.grid(axis="y", visible=False)
+    else:
+        fig, ax = plt.subplots(figsize=(max(5, 0.9 * len(t) + 1.5), 4))
+        ax.bar(pos, t["rate"] * 100, yerr=err, color=PALETTE[0], width=0.6,
+               error_kw={"ecolor": INK_SECONDARY, "elinewidth": 1, "capsize": 3})
+        ax.axhline(BASE_RATE * 100, color=INK_SECONDARY, ls="--", lw=1)
+        ax.text(-0.45, BASE_RATE * 100, f"overall {BASE_RATE:.1%}", color=INK_SECONDARY, fontsize=9, va="bottom")
+        ax.set_xticks(pos, tick_labels, fontsize=9)
+        ax.set_ylabel("30-day readmission rate (%)")
+        if xlabel:
+            ax.set_xlabel(xlabel)
+        ax.grid(axis="x", visible=False)
+    ax.set_title(title)
+    save_fig(fig, fig_name)
+    display(t.style.format({"n": "{:,}", "positives": "{:,}", "rate": "{:.1%}", "ci_low": "{:.1%}", "ci_high": "{:.1%}"}))
+    return t
+
+
+# EDA-only helper columns (readable labels / capped counts); they are NOT model features.
+eda = train_df.copy()
+eda["age_bracket"] = eda["age_mid"].map(lambda m: f"{int(m - 5)}-{int(m + 5)}")
+eda["inpatient_visits"] = eda["number_inpatient"].clip(upper=5).map(lambda v: "5+" if v == 5 else str(v))
+
+# %%
+age_order = sorted(eda["age_bracket"].unique(), key=lambda s: int(s.split("-")[0]))
+rate_age = plot_rate_by(eda, "age_bracket", "30-day readmission rate by age", "03_rate_by_age",
+                        order=age_order, xlabel="Age bracket (years)")
+
+# %% [markdown]
+# **Finding:** risk rises with age. Patients under 20 have low rates (2–5%, small groups with wide intervals), ages 20–60
+# are flat at about 7%, and the rate climbs from 60 onwards to a peak of **10.9% at 80–90**. The pattern is roughly
+# monotonic, which supports encoding age as an ordinal number (`age_mid`).
+
+# %%
+rate_inp = plot_rate_by(eda, "inpatient_visits", "30-day readmission rate by inpatient visits in the prior year",
+                        "04_rate_by_number_inpatient", order=["0", "1", "2", "3", "4", "5+"],
+                        xlabel="Inpatient admissions in the previous year")
+
+# %% [markdown]
+# **Finding:** this is the **strongest gradient in the EDA**. The rate goes from 8.1% for patients with no inpatient stay in
+# the previous year to 13.2% after one, 17.4% after two, about 24% after three or four, and **34% after five or more**, so
+# 4× the baseline. Prior admissions are a classic marker of chronic, unstable disease. Note that only 12% of patients have
+# any prior admission, so the feature is highly informative but only for a minority.
+
+# %%
+rate_diag = plot_rate_by(eda, "diag_1_group", "30-day readmission rate by primary diagnosis group",
+                         "05_rate_by_primary_diagnosis", horizontal=True)
+
+# %% [markdown]
+# **Finding:** primary-diagnosis groups differ only modestly: from 7.4% (Respiratory) to 10.5% (Injury), with Circulatory
+# (the largest group, 31% of patients) at 9.8%. Most intervals overlap the overall rate, so the primary diagnosis *alone* is
+# a weak signal. It may still help in combination with other features. The "Missing" level (n=7) is too small to interpret.
+
+# %%
+rate_a1c = plot_rate_by(eda, "A1Cresult", "30-day readmission rate by HbA1c test result", "06_rate_by_a1c",
+                        order=["Not measured", "Norm", ">7", ">8"], xlabel="HbA1c result")
+
+# %% [markdown]
+# **Finding:** HbA1c was **not measured in 82%** of encounters. The readmission rate is almost flat across results
+# (8.2–9.1%). Patients *with* a measurement are slightly *less* often readmitted than unmeasured patients, even when
+# the result is high (>8: 8.2%). This agrees with Strack et al. (2014), who found that ordering the test was associated
+# with lower readmission, possibly because a high result triggers a change in treatment. Overall it is a weak predictor.
+
+# %%
+rate_ins = plot_rate_by(eda, "insulin", "30-day readmission rate by insulin status during the stay",
+                        "07_rate_by_insulin", order=["No", "Steady", "Down", "Up"], xlabel="Insulin")
+
+# %% [markdown]
+# **Finding:** patients whose insulin dose was **changed** during the stay (Down 10.5%, Up 10.0%) are readmitted more often
+# than patients on a steady dose (9.2%) or without insulin (8.3%). A dose change suggests unstable glucose control. This is
+# a real but modest effect of about 2 percentage points.
+
+# %%
+rate_dis = plot_rate_by(eda, "discharge_group", "30-day readmission rate by discharge destination",
+                        "08_rate_by_discharge", horizontal=True)
+
+# %% [markdown]
+# **Finding:** discharge destination separates risk strongly. Patients sent **home** have the lowest rate (6.9%).
+# Patients discharged to a **skilled nursing / long-term care facility** have 13.1%, and patients **transferred to another
+# hospital, rehab or inpatient unit** have **20.1%** (about 3× home). Destination is a proxy for frailty and severity of
+# illness at discharge. *Left AMA* (9.9%) has a wide interval (n=325), so this sample does not show a reliable difference
+# for it.
+
+# %% [markdown]
+# ### 6.4 Correlation between numeric features
+# We use **Spearman** (rank) correlation rather than Pearson. Most numeric features are skewed counts (many zeros, long
+# right tails), and Spearman captures any monotonic relationship without being dominated by a few extreme values. The
+# target is included as the last row, so we can also read each feature's correlation with readmission.
+
+# %%
+from matplotlib.colors import LinearSegmentedColormap
+
+corr = train_df[NUM_FEATURES + [TARGET]].corr(method="spearman")
+diverging = LinearSegmentedColormap.from_list("blue_gray_red", [PALETTE[0], "#efefef", PALETTE[7]])
+fig, ax = plt.subplots(figsize=(9, 7.5))
+corr_plot = corr.iloc[1:, :-1]  # drop the trivial diagonal (a feature with itself)
+sns.heatmap(corr_plot, mask=np.triu(np.ones_like(corr_plot, dtype=bool), k=1), cmap=diverging, vmin=-1, vmax=1, center=0, annot=True, fmt=".2f",
+            annot_kws={"size": 8}, linewidths=1, linecolor="white", square=True,
+            cbar_kws={"shrink": 0.7, "label": "Spearman correlation"}, ax=ax)
+ax.set_title("Spearman correlation of numeric features (training set)")
+ax.grid(False)
+save_fig(fig, "09_correlation_heatmap")
+
+strong_pairs = (
+    corr.where(~np.tril(np.ones_like(corr, dtype=bool))).stack()
+    .rename("rho").reset_index().rename(columns={"level_0": "feature_a", "level_1": "feature_b"})
+    .loc[lambda d: d["rho"].abs() >= 0.5].sort_values("rho", key=abs, ascending=False)
+)
+print("Feature pairs with |rho| >= 0.5:")
+display(strong_pairs.style.format({"rho": "{:.2f}"}).hide(axis="index"))
+print("Correlation with target:")
+display(corr[TARGET].drop(TARGET).sort_values(key=abs, ascending=False).to_frame("rho_with_target").T.round(3))
+
+# %% [markdown]
+# **Finding:** the only strong correlations are by construction: `total_prior_visits` with its components (ρ=0.69 with
+# outpatient, 0.62 with inpatient). `num_medications` and `time_in_hospital` correlate moderately (0.47): longer stays
+# involve more drugs. Otherwise there is little redundancy, and the regularised logistic regression can handle the
+# engineered sum. Every numeric feature correlates **only weakly with the target** (max ρ=0.085 for `number_inpatient`).
+# No single variable predicts readmission well, so we should expect **moderate** performance from a model that combines
+# many weak signals.
+
+# %% [markdown]
+# ### 6.5 Outlier detection (IQR rule)
+# The IQR rule flags a value as an outlier if it lies outside **[Q1 − 1.5·IQR, Q3 + 1.5·IQR]**. We *detect* and report
+# outliers but do **not** remove them blindly. An outlier only justifies removal if it is an error (impossible value,
+# data-entry mistake), and a large count is not an error.
+
+# %%
+iqr_rows = []
+for col in NUM_FEATURES:
+    s = train_df[col]
+    q1, q3 = s.quantile([0.25, 0.75])
+    iqr = q3 - q1
+    lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
+    out = (s < lo) | (s > hi)
+    iqr_rows.append({
+        "feature": col, "min": s.min(), "q1": q1, "median": s.median(), "q3": q3, "max": s.max(),
+        "lower_fence": lo, "upper_fence": hi, "n_outliers": int(out.sum()), "pct_outliers": out.mean() * 100,
+        "readmit_rate_outliers": train_df.loc[out, TARGET].mean() if out.any() else np.nan,
+        "readmit_rate_others": train_df.loc[~out, TARGET].mean(),
+    })
+iqr_table = pd.DataFrame(iqr_rows).sort_values("pct_outliers", ascending=False)
+iqr_table.to_csv(RES_DIR / "outliers_iqr.csv", index=False)
+display(iqr_table.style.format(precision=1, thousands=",")
+        .format({"readmit_rate_outliers": "{:.1%}", "readmit_rate_others": "{:.1%}", "pct_outliers": "{:.1f}%"})
+        .hide(axis="index"))
+
+# %%
+fig, axes = plt.subplots(3, 4, figsize=(13, 8.5))
+for ax, col in zip(axes.ravel(), NUM_FEATURES):
+    ax.boxplot(train_df[col], widths=0.5, patch_artist=True,
+               boxprops={"facecolor": "#cce3fd", "edgecolor": PALETTE[0]},
+               medianprops={"color": PALETTE[0], "linewidth": 2},
+               whiskerprops={"color": INK_SECONDARY}, capprops={"color": INK_SECONDARY},
+               flierprops={"marker": "o", "markersize": 3, "markerfacecolor": PALETTE[1],
+                           "markeredgecolor": "none", "alpha": 0.4})
+    n_out = int(iqr_table.set_index("feature").loc[col, "n_outliers"])
+    ax.set_title(f"{col}\n{n_out:,} IQR outliers", fontsize=10, loc="center")
+    ax.set_xticks([])
+    ax.grid(axis="x", visible=False)
+fig.suptitle("Numeric features: boxplots with IQR outliers (orange points), training set",
+             x=0.01, ha="left", fontweight="bold", fontsize=13)
+fig.tight_layout()
+save_fig(fig, "10_outlier_boxplots")
+
+# %% [markdown]
+# **Finding and decision: keep all outliers.**
+# - **The IQR rule does not suit zero-inflated counts.** For `number_inpatient`, `number_outpatient`, `number_emergency`
+#   and `n_med_changes` the first and third quartiles are both 0, so IQR = 0 and *every* non-zero value counts as an
+#   "outlier" (up to 25% of rows). These are ordinary patients who had a prior visit or a dose change.
+# - **The values are clinically plausible.** Stays of 1–14 days (the dataset's own inclusion range), up to 81 medications or
+#   132 lab tests in a long, complex stay, and up to 16 diagnoses are all realistic. None are recording errors such as
+#   negative counts or impossible ages.
+# - **The outliers carry signal.** Patients flagged as `number_inpatient` outliers are readmitted at **15.4% vs 8.1%** for
+#   the rest. Removing them would delete exactly the high-risk patients the model must find.
+# - **The models cope with them.** Tree models (Random Forest, LightGBM) split on ranks and do not care about extreme
+#   values. For logistic regression the effect of a few large counts is limited by regularisation.
+
+# %% [markdown]
+# ### 6.6 Feature relevance: mutual information (training set only)
+# **Mutual information (MI)** measures how much knowing a feature reduces uncertainty about the target. Unlike
+# correlation, it captures **any** dependency, non-linear or categorical. It is computed on the **training set only**,
+# because using the test set to rank features would be leakage.
+#
+# **Estimator choice.** Every feature here is discrete: either a category or an integer count. So we use the exact
+# *discrete* (plug-in) estimator for all of them. We do **not** use sklearn's k-nearest-neighbour estimator for the
+# numeric columns: it assumes continuous values and gives unstable, inflated scores for counts with many ties (for
+# example, 88% of `number_inpatient` values are 0).
+# The plug-in estimator has one known bias: features with **many levels** (for example `num_lab_procedures`, about 115
+# values) get some MI purely by chance. We correct for it by subtracting a **chance level**, which is the average MI of
+# the same feature against a *shuffled* target (20 shuffles). Shuffling destroys any real relationship, so what is left
+# is pure noise. The **adjusted MI** is the signal above chance.
+#
+# MI is univariate: it ignores interactions and redundancy (for example `total_prior_visits` vs `number_inpatient`). So
+# we use it as **insight** into which signals matter, not as a hard filter. The models get all features, and the tree
+# models and regularisation handle the weak ones.
+
+# %%
+from matplotlib.patches import Patch
+from sklearn.feature_selection import mutual_info_classif
+from sklearn.preprocessing import OrdinalEncoder
+
+t0 = time.time()
+mi_X = X_train[NUM_FEATURES + CAT_FEATURES].copy()
+mi_X[CAT_FEATURES] = OrdinalEncoder().fit_transform(mi_X[CAT_FEATURES].fillna("Missing"))
+mi_raw = mutual_info_classif(mi_X, y_train, discrete_features=True)
+rng = np.random.default_rng(SEED)
+N_SHUFFLES = 20
+mi_chance = np.mean([mutual_info_classif(mi_X, rng.permutation(y_train.to_numpy()), discrete_features=True)
+                     for _ in range(N_SHUFFLES)], axis=0)
+mi_table = (pd.DataFrame({
+                "feature": mi_X.columns,
+                "type": ["categorical" if c in CAT_FEATURES else "numeric" for c in mi_X.columns],
+                "n_levels": mi_X.nunique().to_numpy(),
+                "mi_raw": mi_raw, "mi_chance": mi_chance, "mi_adjusted": mi_raw - mi_chance})
+            .sort_values("mi_adjusted", ascending=False).reset_index(drop=True))
+mi_table.index += 1
+mi_table.to_csv(RES_DIR / "mutual_information.csv", index_label="rank")
+print(f"Mutual information (+{N_SHUFFLES} shuffles) computed in {time.time() - t0:.1f}s")
+p_pos = y_train.mean()
+target_entropy = -(p_pos * np.log(p_pos) + (1 - p_pos) * np.log(1 - p_pos))
+print(f"Target entropy: {target_entropy:.3f} nats -> best single feature explains {mi_table['mi_adjusted'].iloc[0] / target_entropy:.1%} of it")
+
+top = mi_table.head(20).iloc[::-1]
+fig, ax = plt.subplots(figsize=(8, 6.5))
+colors = [PALETTE[0] if t == "numeric" else PALETTE[1] for t in top["type"]]
+ax.barh(top["feature"], top["mi_adjusted"] * 1000, color=colors, height=0.65)
+ax.set_xlabel(r"Adjusted mutual information with readmitted_30 ($\times 10^{-3}$ nats, chance removed)")
+ax.set_title("Top 20 features by mutual information (training set)")
+ax.grid(axis="y", visible=False)
+ax.legend(handles=[Patch(color=PALETTE[0], label="numeric"), Patch(color=PALETTE[1], label="categorical")],
+          loc="lower right")
+save_fig(fig, "11_mutual_information")
+display(mi_table.head(20).style.format({"mi_raw": "{:.5f}", "mi_chance": "{:.5f}", "mi_adjusted": "{:.5f}"}))
+
+# %% [markdown]
+# **Finding:** `discharge_group` carries the most information, followed by the **utilisation history**
+# (`number_inpatient`, `total_prior_visits`), `time_in_hospital` and `age_mid`. These are the same factors the rate plots
+# highlighted. Diagnosis groups, HbA1c and the individual diabetes drugs rank low. In absolute terms all MI values are
+# tiny: even the best feature removes only about 2% of the target's uncertainty. This is typical for readmission
+# prediction, and it confirms that the models have to **combine many weak signals**.
+
+# %% [markdown]
+# ### 6.7 EDA summary
+# - **Imbalance (9% positives)** → we use PR-AUC as the primary metric, ROC-AUC as secondary, and class-weighted models.
+#   Accuracy is not used.
+# - **Strongest risk factors:** prior inpatient admissions (8% → 34%), discharge destination (home 7% vs transfer 20%),
+#   length of stay and older age.
+# - **Weak factors:** primary diagnosis group, HbA1c result, individual diabetes medications (insulin dose changes add about
+#   2 percentage points).
+# - **Data quality:** no multicollinearity beyond the engineered sum. Outliers are plausible and informative, so we keep them.
+# - **Expectation:** every single feature is weakly related to the target, so good performance has to come from
+#   **combining features**. Non-linear ensembles may capture interactions that logistic regression cannot.
