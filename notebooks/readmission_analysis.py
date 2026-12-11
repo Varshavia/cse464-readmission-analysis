@@ -35,7 +35,15 @@
 # 7. Modeling & hyperparameter tuning
 # 8. Evaluation, interpretation & production value
 #
-# > The notebook is self-contained: **Runtime → Run all** on a fresh Colab runtime reproduces every number, table and figure.
+# > **Running time and reading without re-running.**
+# > - The notebook is self-contained: **Runtime → Run all** on a fresh Colab runtime reproduces every number, table and
+# >   figure.
+# > - A full run takes **about 20 minutes on a free Colab CPU**. Almost all of that is the hyperparameter tuning in
+# >   **Section 7**.
+# > - **All outputs (tables, figures and printed results) are already saved in this notebook**, so you can read it top to
+# >   bottom without running anything. The saved outputs were produced on a 12-core machine, so the printed timings are
+# >   shorter (about 3.5 min in total). The results are identical, because everything is seeded and the library versions
+# >   are pinned.
 
 # %% [markdown]
 # ## 1. Setup
