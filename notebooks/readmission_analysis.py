@@ -39,22 +39,39 @@
 
 # %% [markdown]
 # ## 1. Setup
-# Install the two packages that are not always present on Colab, import libraries, fix random seeds and set
-# a consistent plotting style. `random_state=42` is used everywhere so that every run gives the same results.
+# **Pinned versions.** We pin the exact versions of the libraries that determine model results, so the numbers in this
+# notebook can be reproduced exactly on any machine:
+# - `scikit-learn==1.7.2`: newer releases (1.8+) changed the `LogisticRegression` API (`penalty`/`C` were replaced by
+#   `l1_ratio`/`alpha`). Pinning keeps the notebook working whatever version Colab ships.
+# - `lightgbm==4.6.0` and `ucimlrepo==0.0.7`.
+#
+# The cell installs a package only when the installed version differs from the pin. On a fresh Colab runtime this
+# takes about 30 s. *If you run it after scikit-learn has already been imported, restart the runtime once
+# (Runtime → Restart session) and run all again.*
+#
+# We then import libraries, fix random seeds and set a consistent plotting style. `random_state=42` is used everywhere so
+# that every run gives the same results.
 
 # %%
-import importlib.util
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError, version
 
-# Install only what is missing (ucimlrepo is not preinstalled on Colab; lightgbm usually is).
-REQUIRED_PACKAGES = {"ucimlrepo": "ucimlrepo", "lightgbm": "lightgbm"}  # import name -> pip name
-missing = [pip for mod, pip in REQUIRED_PACKAGES.items() if importlib.util.find_spec(mod) is None]
-if missing:
-    print("Installing:", missing)
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
-else:
-    print("All required packages already installed.")
+PINNED = {"scikit-learn": "1.7.2", "lightgbm": "4.6.0", "ucimlrepo": "0.0.7"}
+
+
+def installed_version(pkg):
+    try:
+        return version(pkg)
+    except PackageNotFoundError:
+        return None
+
+
+to_install = [f"{pkg}=={ver}" for pkg, ver in PINNED.items() if installed_version(pkg) != ver]
+if to_install:
+    print("Installing:", to_install)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *to_install])
+print({pkg: installed_version(pkg) for pkg in PINNED})
 
 # %%
 import random
@@ -71,6 +88,8 @@ import seaborn as sns
 from IPython.display import Markdown, display
 
 warnings.filterwarnings("ignore", category=FutureWarning)
+# Harmless LightGBM 4.6 + scikit-learn quirk: it warns about feature names even when fitted on plain numpy arrays.
+warnings.filterwarnings("ignore", message="X does not have valid feature names")
 
 SEED = 42
 random.seed(SEED)
@@ -86,7 +105,10 @@ pd.set_option("display.max_columns", 60)
 pd.set_option("display.width", 160)
 
 NOTEBOOK_START = time.time()
-print(f"Python {sys.version.split()[0]} | pandas {pd.__version__} | numpy {np.__version__}")
+import sklearn
+
+print(f"Python {sys.version.split()[0]} | pandas {pd.__version__} | numpy {np.__version__} | "
+      f"scikit-learn {sklearn.__version__}")
 print("Project root:", ROOT)
 
 # %%
@@ -902,3 +924,291 @@ display(mi_table.head(20).style.format({"mi_raw": "{:.5f}", "mi_chance": "{:.5f}
 # - **Data quality:** no multicollinearity beyond the engineered sum. Outliers are plausible and informative, so we keep them.
 # - **Expectation:** every single feature is weakly related to the target, so good performance has to come from
 #   **combining features**. Non-linear ensembles may capture interactions that logistic regression cannot.
+
+# %% [markdown]
+# ## 7. Modeling & hyperparameter tuning
+#
+# ### 7.1 Preprocessing inside a Pipeline (no leakage)
+# Imputers, scalers and encoders **learn** from data: medians, means, standard deviations, category lists. If we fitted
+# them on the whole training set *before* cross-validation, every validation fold would already have influenced the
+# preprocessing, and the CV score would be slightly optimistic. Putting them **inside a `Pipeline`** means
+# `RandomizedSearchCV` refits them on the training part of every fold, so each validation fold stays truly unseen.
+#
+# | Feature type | Steps | Why |
+# |---|---|---|
+# | Numeric (12) | median imputation → `StandardScaler` | The median is robust to the skewed counts. Scaling puts all features on one scale, which regularised logistic regression needs (the penalty treats all coefficients alike). Trees ignore scaling, and it does them no harm. |
+# | Categorical (34) | most-frequent imputation → `OneHotEncoder(handle_unknown="ignore", min_frequency=0.005)` | One-hot encoding avoids imposing a false order. `handle_unknown="ignore"` gives a category never seen in training an all-zero row instead of an error. `min_frequency` merges levels with < 0.5% of training rows into one "infrequent" column, which removes about 30 noisy, nearly empty columns (for example rare dose changes of rare drugs). |
+#
+# We use the **same preprocessing for all models** so that the comparison is about the algorithms, not the feature
+# engineering.
+
+# %%
+from scipy.stats import loguniform, randint, uniform
+from sklearn.compose import ColumnTransformer
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import average_precision_score
+from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, cross_validate
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+from lightgbm import LGBMClassifier
+
+N_JOBS = -1  # use all CPU cores (2 on free Colab)
+# Search budget per model (number of sampled configurations). Lower these if your runtime is slow.
+N_ITER = {"Logistic Regression": 10, "Random Forest": 8, "LightGBM": 20}
+
+
+def make_preprocessor():
+    numeric = Pipeline([("impute", SimpleImputer(strategy="median")),
+                        ("scale", StandardScaler())])
+    categorical = Pipeline([("impute", SimpleImputer(strategy="most_frequent")),
+                            ("onehot", OneHotEncoder(handle_unknown="ignore", min_frequency=0.005,
+                                                     sparse_output=False))])
+    return ColumnTransformer([("num", numeric, NUM_FEATURES), ("cat", categorical, CAT_FEATURES)])
+
+
+n_cols = make_preprocessor().fit(X_train, y_train).transform(X_train.head()).shape[1]
+print(f"Preprocessed feature matrix: {n_cols} columns ({len(NUM_FEATURES)} numeric + {n_cols - len(NUM_FEATURES)} one-hot)")
+
+# %% [markdown]
+# ### 7.2 Cross-validation and search strategy
+# - **`StratifiedKFold(5, shuffle=True, random_state=42)`**: every fold keeps the 9% positive rate. With a rare class,
+#   unstratified folds could differ noticeably in prevalence and make the scores noisy. Five folds give a mean ± std, so
+#   we can see whether differences between configurations are larger than the noise.
+# - **`RandomizedSearchCV`** instead of a grid search: with a fixed budget, random sampling tries **more distinct values
+#   of each hyperparameter**. Usually only a few hyperparameters really matter, and a grid wastes most of its budget
+#   varying the unimportant ones (Bergstra & Bengio, 2012). Continuous parameters such as `C` or `learning_rate` are
+#   sampled from **log-uniform** distributions because their effect scales multiplicatively.
+# - **Scoring = `average_precision`** (PR-AUC), our primary metric (see Section 6.2). We also record ROC-AUC, but the
+#   best configuration is chosen (`refit`) on PR-AUC only.
+# - **Overfitting check**: after the search, the best configuration is refitted on the full training set and scored on
+#   the same training data. A train PR-AUC far above the CV PR-AUC means the model memorises the training data.
+#   (We skip `return_train_score=True`, which would score every one of the ~190 fits on its training folds and almost
+#   double the tuning time.)
+# - **`n_iter` per model** is sized to keep the notebook under about 20 min on a free Colab CPU (2 cores). Cheap models
+#   get more iterations.
+# - **Coarse-to-fine search ranges.** A wider pilot search (same 5-fold CV, training data only, so no test information
+#   was used) showed regions that are consistently worse: LightGBM learning rates > 0.05, `min_child_samples` < 50, and
+#   Random Forest leaves of size 1, where trees memorise the training set (train PR-AUC = 1.0) and CV drops to about
+#   0.14–0.16. The final ranges below exclude those regions, so the limited budget is spent where it matters.
+# - **Parallelism**: the search runs folds in parallel (`n_jobs=-1`) while each model uses 1 core, so the CPU is not
+#   oversubscribed.
+
+# %%
+CV = StratifiedKFold(n_splits=5, shuffle=True, random_state=SEED)
+SCORING = {"pr_auc": "average_precision", "roc_auc": "roc_auc"}
+NEG_POS_RATIO = (y_train == 0).sum() / (y_train == 1).sum()
+print(f"Negative/positive ratio in training set: {NEG_POS_RATIO:.1f}")
+
+searches, search_summary = {}, []
+
+
+def run_search(name, estimator, param_distributions, n_iter):
+    """Randomized search over a preprocessing+model pipeline, with timing and saved results."""
+    pipe = Pipeline([("prep", make_preprocessor()), ("model", estimator)])
+    search = RandomizedSearchCV(pipe, param_distributions, n_iter=n_iter, scoring=SCORING,
+                                refit="pr_auc", cv=CV, n_jobs=N_JOBS, random_state=SEED)
+    t0 = time.time()
+    search.fit(X_train, y_train)
+    elapsed = time.time() - t0
+    searches[name] = search
+    train_pr_auc = average_precision_score(y_train, search.predict_proba(X_train)[:, 1])  # refit best model
+
+    res = pd.DataFrame(search.cv_results_)
+    keep = ([c for c in res.columns if c.startswith("param_")] +
+            ["mean_test_pr_auc", "std_test_pr_auc", "rank_test_pr_auc",
+             "mean_test_roc_auc", "std_test_roc_auc", "mean_fit_time"])
+    res = res[keep].sort_values("rank_test_pr_auc")
+    res.columns = [c.replace("param_model__", "") for c in res.columns]
+    res.to_csv(RES_DIR / f"cv_results_{name.lower().replace(' ', '_')}.csv", index=False)
+
+    best = res.iloc[0]
+    best_params = {k.replace("model__", ""): v for k, v in search.best_params_.items()}
+    search_summary.append({
+        "model": name,
+        "best_params": best_params,
+        "cv_pr_auc_mean": best["mean_test_pr_auc"], "cv_pr_auc_std": best["std_test_pr_auc"],
+        "cv_roc_auc_mean": best["mean_test_roc_auc"], "cv_roc_auc_std": best["std_test_roc_auc"],
+        "train_pr_auc_refit": train_pr_auc,
+        "n_iter": n_iter, "n_fits": n_iter * CV.get_n_splits(), "search_time_s": round(elapsed, 1),
+    })
+    print(f"[{name}] {n_iter} candidates x {CV.get_n_splits()} folds = {n_iter * CV.get_n_splits()} fits "
+          f"in {elapsed:.1f}s ({elapsed / 60:.1f} min)")
+    print(f"  best CV PR-AUC = {best['mean_test_pr_auc']:.4f} ± {best['std_test_pr_auc']:.4f} | "
+          f"ROC-AUC = {best['mean_test_roc_auc']:.4f} | train PR-AUC (refit) = {train_pr_auc:.4f}")
+    print(f"  best params: {best_params}")
+    return search
+
+
+# %% [markdown]
+# ### 7.3 Model 0: baseline (`DummyClassifier`)
+# The dummy always predicts the training prevalence as the probability, so it has **no skill**. Its PR-AUC equals the
+# positive rate (about 0.09). Any real model must clearly beat it. There is nothing to tune, so we only cross-validate it
+# with the same folds.
+
+# %%
+t0 = time.time()
+dummy_pipe = Pipeline([("prep", make_preprocessor()), ("model", DummyClassifier(strategy="prior"))])
+dummy_cv = cross_validate(dummy_pipe, X_train, y_train, cv=CV, scoring=SCORING, n_jobs=N_JOBS)
+dummy_pipe.fit(X_train, y_train)  # refit on the full training set (used in the final evaluation)
+search_summary.append({
+    "model": "Dummy", "best_params": {"strategy": "prior"},
+    "cv_pr_auc_mean": dummy_cv["test_pr_auc"].mean(), "cv_pr_auc_std": dummy_cv["test_pr_auc"].std(),
+    "cv_roc_auc_mean": dummy_cv["test_roc_auc"].mean(), "cv_roc_auc_std": dummy_cv["test_roc_auc"].std(),
+    "train_pr_auc_refit": average_precision_score(y_train, dummy_pipe.predict_proba(X_train)[:, 1]),
+    "n_iter": 0, "n_fits": CV.get_n_splits(), "search_time_s": round(time.time() - t0, 1),
+})
+print(f"[Dummy] CV PR-AUC = {dummy_cv['test_pr_auc'].mean():.4f} | ROC-AUC = {dummy_cv['test_roc_auc'].mean():.4f} "
+      f"({time.time() - t0:.1f}s)")
+
+# %% [markdown]
+# ### 7.4 Model 1: Logistic Regression
+# A **linear, interpretable baseline**. Each coefficient is the change in log-odds per unit of a feature, which
+# clinicians can read directly.
+# - `class_weight="balanced"` weights the rare positives about 10× more in the loss, so the model does not just learn
+#   "always negative".
+# - **`C`** is the inverse regularisation strength: smaller `C` means stronger shrinkage of the coefficients.
+#   **`penalty`**: `l2` shrinks all coefficients smoothly, while `l1` can set some exactly to zero, which performs
+#   feature selection.
+# - Solver `liblinear` supports both penalties and is fast on this data size. `saga` gave the same scores about 5×
+#   slower in our tests. `C` is searched in [10⁻³, 1]: above C≈0.1 the score is flat, and L1 fits become very slow.
+
+# %%
+lr_search = run_search(
+    "Logistic Regression",
+    LogisticRegression(solver="liblinear", class_weight="balanced", max_iter=1000, random_state=SEED),
+    {"model__C": loguniform(1e-3, 1e0), "model__penalty": ["l1", "l2"]},
+    n_iter=N_ITER["Logistic Regression"],
+)
+
+# %% [markdown]
+# ### 7.5 Model 2: Random Forest
+# **Bagging of decision trees.** Each tree sees a bootstrap sample and a random subset of features at each split, and
+# averaging many decorrelated trees reduces variance. It captures non-linearities and interactions (for example
+# *age × prior admissions*) automatically.
+# - `class_weight="balanced_subsample"` re-balances classes **within each bootstrap sample**.
+# - **`n_estimators`**: more trees give a more stable average, with diminishing returns.
+# - **`max_depth`, `min_samples_leaf`**: control tree complexity. Deep trees with tiny leaves memorise noise, which is
+#   especially risky with a 9% minority class. (Leaf size 1 was excluded after the pilot search.)
+# - **`max_features`**: features considered per split. Smaller values give more diverse trees.
+# - `max_samples=0.5` (fixed): each tree is grown on a 50% bootstrap sample. This roughly **halves the training time**
+#   with no loss of PR-AUC in our tests, and it adds diversity between trees.
+
+# %%
+rf_search = run_search(
+    "Random Forest",
+    RandomForestClassifier(class_weight="balanced_subsample", max_samples=0.5, n_jobs=1, random_state=SEED),
+    {"model__n_estimators": randint(100, 251),
+     "model__max_depth": [6, 8, 12, 16, None],
+     "model__min_samples_leaf": [5, 10, 20, 50],
+     "model__max_features": ["sqrt", 0.1, 0.2]},
+    n_iter=N_ITER["Random Forest"],
+)
+
+# %% [markdown]
+# ### 7.6 Model 3: LightGBM (gradient boosting)
+# **Boosting** builds trees *sequentially*, and each new tree corrects the errors of the ensemble so far. It is usually
+# the strongest family of models for tabular data. LightGBM grows trees leaf-wise with histogram binning, which makes it
+# very fast.
+# - **`n_estimators` × `learning_rate`**: the number of boosting rounds and the step size. Small steps with more rounds
+#   generalise better.
+# - **`num_leaves`, `min_child_samples`**: tree complexity, and the minimum number of samples per leaf (a regulariser).
+# - **`subsample`, `colsample_bytree`**: row and column subsampling per tree (stochastic boosting), which reduces
+#   overfitting. *Note:* LightGBM only applies `subsample` when `subsample_freq > 0`, so we set `subsample_freq=1`.
+# - **`reg_lambda`**: L2 penalty on leaf values.
+# - **`scale_pos_weight`** ∈ {1, √ratio, ratio≈10}: up-weights positives. For a *ranking* metric such as PR-AUC, heavy
+#   re-weighting does not necessarily help, so we let cross-validation decide instead of fixing `is_unbalance=True`.
+
+# %%
+lgbm_search = run_search(
+    "LightGBM",
+    LGBMClassifier(subsample_freq=1, n_jobs=1, random_state=SEED, verbose=-1),
+    {"model__n_estimators": randint(100, 501),
+     "model__learning_rate": loguniform(0.01, 0.06),
+     "model__num_leaves": randint(15, 96),
+     "model__min_child_samples": randint(50, 301),
+     "model__subsample": uniform(0.6, 0.4),          # U(0.6, 1.0)
+     "model__colsample_bytree": uniform(0.3, 0.6),   # U(0.3, 0.9)
+     "model__reg_lambda": loguniform(1e-3, 30),
+     "model__scale_pos_weight": [1.0, float(np.sqrt(NEG_POS_RATIO)), float(NEG_POS_RATIO)]},
+    n_iter=N_ITER["LightGBM"],
+)
+
+# %% [markdown]
+# ### 7.7 Best configuration per model
+
+# %%
+MODEL_ORDER = ["Dummy", "Logistic Regression", "Random Forest", "LightGBM"]
+MODEL_COLORS = {"Dummy": "#9c9c9c", "Logistic Regression": PALETTE[0], "Random Forest": PALETTE[1],
+                "LightGBM": PALETTE[2]}
+
+
+def fmt_param(v):
+    return f"{v:.4g}" if isinstance(v, (float, np.floating)) else str(v)
+
+
+best_params_df = (pd.DataFrame(search_summary).set_index("model").loc[MODEL_ORDER].reset_index())
+best_params_df["best_params"] = best_params_df["best_params"].map(
+    lambda d: "; ".join(f"{k}={fmt_param(v)}" for k, v in sorted(d.items())))
+best_params_df.to_csv(RES_DIR / "best_params.csv", index=False)
+
+display(best_params_df[["model", "cv_pr_auc_mean", "cv_pr_auc_std", "cv_roc_auc_mean", "train_pr_auc_refit",
+                        "n_fits", "search_time_s"]]
+        .style.format({"cv_pr_auc_mean": "{:.4f}", "cv_pr_auc_std": "{:.4f}", "cv_roc_auc_mean": "{:.4f}",
+                       "train_pr_auc_refit": "{:.4f}", "search_time_s": "{:.1f}"}).hide(axis="index"))
+
+long_params = pd.DataFrame([
+    {"model": name, "hyperparameter": k.replace("model__", ""), "best value": fmt_param(v)}
+    for name, s in searches.items() for k, v in sorted(s.best_params_.items())
+])
+display(Markdown(md_table(long_params)))
+total_search = sum(r["search_time_s"] for r in search_summary)
+print(f"Total tuning time: {total_search:.0f}s ({total_search / 60:.1f} min)")
+
+# %%
+fig, ax = plt.subplots(figsize=(9, 3.8))
+rng_jit = np.random.default_rng(SEED)
+for i, name in enumerate(["Logistic Regression", "Random Forest", "LightGBM"]):
+    res = pd.read_csv(RES_DIR / f"cv_results_{name.lower().replace(' ', '_')}.csv")
+    yj = i + rng_jit.uniform(-0.15, 0.15, len(res))
+    ax.scatter(res["mean_test_pr_auc"], yj, s=28, color=MODEL_COLORS[name], alpha=0.45, edgecolor="none",
+               label="all sampled configurations" if i == 0 else None)
+    b = res.iloc[0]
+    ax.errorbar(b["mean_test_pr_auc"], i, xerr=b["std_test_pr_auc"], fmt="D", ms=9, color=MODEL_COLORS[name],
+                mec="white", mew=1.5, ecolor=INK_SECONDARY, capsize=4, label="best (mean ± std over 5 folds)" if i == 0 else None)
+    ax.text(b["mean_test_pr_auc"], i + 0.3, f"{b['mean_test_pr_auc']:.3f}", ha="center", fontsize=9, color=INK)
+dummy_ap = best_params_df.set_index("model").loc["Dummy", "cv_pr_auc_mean"]
+ax.axvline(dummy_ap, color=INK_SECONDARY, ls="--", lw=1)
+ax.text(dummy_ap, 2.55, f" no-skill baseline (Dummy) = {dummy_ap:.3f}", color=INK_SECONDARY, fontsize=9, va="center")
+ax.set_yticks(range(3), ["Logistic Regression", "Random Forest", "LightGBM"])
+ax.set_ylim(-0.5, 2.75)
+ax.set_xlabel("Cross-validated PR-AUC (average precision), training set")
+ax.set_title("Hyperparameter search: CV PR-AUC of every sampled configuration")
+ax.grid(axis="y", visible=False)
+ax.legend(loc="center", bbox_to_anchor=(0.42, 0.5), fontsize=9)
+save_fig(fig, "12_cv_search_results")
+
+# %% [markdown]
+# **Findings from tuning (cross-validation on the training set):**
+# - **All three models clearly beat the no-skill baseline.** CV PR-AUC is 0.162 for Logistic Regression, 0.175 for Random
+#   Forest and 0.177 for LightGBM, against 0.090 for the Dummy, so roughly **2× the baseline**. CV ROC-AUC is 0.647, 0.655
+#   and 0.658.
+# - **The tree ensembles beat the linear model** by about 0.014 PR-AUC, which is about 2 fold-standard-deviations. Non-linear
+#   effects and interactions add a little signal. **Random Forest and LightGBM are statistically tied** (a 0.0015 difference
+#   against a std of about 0.008). The test set will rank them, but a small gap between them should not be
+#   over-interpreted.
+# - **Sensitivity to tuning:** logistic regression is almost flat across `C` and `penalty` (0.157–0.162). With 56k rows and
+#   152 columns, regularisation barely matters. The ensembles react more to their hyperparameters (LightGBM 0.162–0.177).
+# - **Overfitting check** (train PR-AUC of the refitted best model vs CV): LR 0.165 vs 0.162 (no overfitting, high bias);
+#   LightGBM 0.32 vs 0.177 (moderate); Random Forest 0.58 vs 0.175 (it memorises much of the training set). Its CV score
+#   is still among the best, because averaging many trees keeps memorisation from hurting generalisation much.
+# - **LightGBM's best configuration is strongly regularised**: a small learning rate (0.025), about 230 trees, large leaves
+#   (`min_child_samples`=113) and 42% of the columns per tree. That fits a weak, noisy signal. It also chose
+#   `scale_pos_weight=1`: re-weighting the classes does **not** improve a *ranking* metric such as PR-AUC. Re-weighting
+#   mainly shifts the predicted probabilities, and we handle the decision cut-off separately with threshold tuning
+#   (Section 8).
+# - **Absolute performance is modest.** This is typical for 30-day readmission from administrative data: commonly reported
+#   ROC-AUCs on this dataset are around 0.65–0.70. Much of what drives readmission (social support, adherence, care after
+#   discharge) is not in the data.
